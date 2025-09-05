@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>AI Phân Loại Rác - WebViewer</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 0; padding: 0; }
+    header { padding: 12px 16px; font-weight: 700; }
+    #wrap { padding: 12px 16px; }
+    video, canvas { width: 100%; max-width: 480px; border-radius: 16px; display: block; }
+    .row { display: flex; gap: 12px; align-items: center; margin: 12px 0; flex-wrap: wrap; }
+    button { padding: 10px 14px; border-radius: 999px; border: 1px solid #e0e0e0; background: #fafafa; }
+    #log { font-size: 14px; white-space: pre-line; }
+    .badge { padding: 4px 8px; border-radius: 10px; border: 1px solid #e0e0e0; background: #fff; }
+  </style>
+</head>
+<body>
+  <header>AI Phân Loại Rác (Teachable Machine + Thunkable Web Viewer)</header>
+  <div id="wrap">
+    <div class="row">
+      <label class="badge">Trạng thái: <span id="status">Chưa khởi động</span></label>
+      <label class="badge">Model: <span id="modelName">Chưa tải</span></label>
+    </div>
+    <div class="row">
+      <button id="btnStart">Bắt đầu camera</button>
+      <button id="btnStop" disabled>Dừng</button>
+      <button id="btnSnap" disabled>Chụp & Dự đoán 1 lần</button>
+      <button id="btnToggle" disabled>Bật/Tắt quét liên tục</button>
+    </div>
+    <video id="video" playsinline autoplay muted></video>
+    <canvas id="canvas" style="display:none;"></canvas>
+    <div class="row">
+      <div id="result" class="badge">Kết quả: (chưa có)</div>
+      <div id="conf" class="badge">Độ tin cậy: -</div>
+    </div>
+    <div id="topk"></div>
+    <div id="log"></div>
+  </div>
+
+  <!-- Thunkable Webviewer Extension for messaging -->
+  <script src="https://thunkable.github.io/webviewer-extension/thunkableWebviewerExtension.js"></script>
+  <!-- TensorFlow.js + Teachable Machine -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.12.0/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@teachablemachine/image@0.8/dist/teachablemachine-image.min.js"></script>
+
+  <script>
+    // TODO: THAY BẰNG URL MODEL CỦA BẠN (dạng https://teachablemachine.withgoogle.com/models/XXXXX/)
+    const MODEL_URL_BASE = "https://teachablemachine.withgoogle.com/models/XXXXX/";
+    const PREDICT_INTERVAL_MS = 500; // khoảng cách giữa các lần dự đoán khi quét liên tục
+
+    let model, maxPredictions = 0;
+    let video = document.getElementById('video');
+    let canvas = document.getElementById('canvas');
+    let statusEl = document.getElementById('status');
+    let modelNameEl = document.getElementById('modelName');
+    let resultEl = document.getElementById('result');
+    let confEl = document.getElementById('conf');
+    let topkEl = document.getElementById('topk');
+    let logEl = document.getElementById('log');
+    let stream = null;
+    let continuous = false;
+    let predictTimer = null;
+
+    const btnStart = document.getElementById('btnStart');
+    const btnStop = document.getElementById('btnStop');
+    const btnSnap = document.getElementById('btnSnap');
+    const btnToggle = document.getElementById('btnToggle');
+
+    function log(msg) {
+      console.log(msg);
+      logEl.textContent = (logEl.textContent + "\n" + msg).trim();
+    }
+
+    async function loadModel() {
+      try {
+        const modelURL = MODEL_URL_BASE + "model.json";
+        const metadataURL = MODEL_URL_BASE + "metadata.json";
+        log("Đang tải model...");
+        model = await tmImage.load(modelURL, metadataURL);
+        maxPredictions = model.getTotalClasses();
+        modelNameEl.textContent = (model.getClassLabels && model.getClassLabels().join(", ")) || (maxPredictions + " lớp");
+        log("Model đã tải. Số lớp: " + maxPredictions);
+      } catch (e) {
+        log("Lỗi tải model: " + e.message);
+        alert("Không thể tải model. Kiểm tra MODEL_URL_BASE và kết nối mạng.");
+      }
+    }
+
+    async function startCamera() {
+      try {
+        statusEl.textContent = "Yêu cầu quyền camera...";
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "environment" }, audio: false
+        });
+        video.srcObject = stream;
+        await video.play();
+        statusEl.textContent = "Camera đã bật";
+        btnStop.disabled = false;
+        btnSnap.disabled = false;
+        btnToggle.disabled = false;
+      } catch (e) {
+        statusEl.textContent = "Lỗi camera";
+        alert("Không thể truy cập camera: " + e.message);
+      }
+    }
+
+    function stopCamera() {
+      if (stream) {
+        const tracks = stream.getTracks();
+        tracks.forEach(t => t.stop());
+        stream = null;
+        video.srcObject = null;
+        statusEl.textContent = "Đã tắt camera";
+      }
+      stopContinuous();
+      btnStop.disabled = true;
+      btnSnap.disabled = true;
+      btnToggle.disabled = true;
+    }
+
+    async function predictOnce() {
+      if (!model || !video.srcObject) return;
+      // Vẽ khung hình hiện tại lên canvas để dự đoán
+      canvas.width = video.videoWidth || 224;
+      canvas.height = video.videoHeight || 224;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+      const predictions = await model.predict(canvas);
+      if (!predictions || !predictions.length) return;
+
+      // sắp xếp theo xác suất giảm dần
+      predictions.sort((a,b) => b.probability - a.probability);
+      const best = predictions[0];
+      const label = best.className;
+      const prob = Math.round(best.probability * 100);
+
+      resultEl.textContent = "Kết quả: " + label;
+      confEl.textContent = "Độ tin cậy: " + prob + "%";
+
+      // hiển thị top-k
+      const k = Math.min(3, predictions.length);
+      let html = "<div class='row'>Top-" + k + ":</div>";
+      for (let i = 0; i < k; i++) {
+        const p = predictions[i];
+        html += "<div class='badge'>" + p.className + ": " + Math.round(p.probability*100) + "%</div> ";
+      }
+      topkEl.innerHTML = html;
+
+      // Gửi kết quả sang Thunkable (JSON)
+      const payload = {
+        type: "prediction",
+        label,
+        probability: prob,
+        topk: predictions.slice(0, k).map(p => ({ label: p.className, probability: Math.round(p.probability*100)}))
+      };
+      if (window.ThunkableWebviewerExtension) {
+        window.ThunkableWebviewerExtension.postMessage(JSON.stringify(payload));
+      } else if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
+        window.ReactNativeWebView.postMessage(JSON.stringify(payload));
+      }
+    }
+
+    function startContinuous() {
+      if (predictTimer) return;
+      continuous = true;
+      predictTimer = setInterval(predictOnce, PREDICT_INTERVAL_MS);
+      statusEl.textContent = "Quét liên tục";
+      btnToggle.textContent = "Tạm dừng quét";
+    }
+
+    function stopContinuous() {
+      continuous = false;
+      if (predictTimer) {
+        clearInterval(predictTimer);
+        predictTimer = null;
+      }
+      btnToggle.textContent = "Bật quét liên tục";
+    }
+
+    btnStart.addEventListener('click', async () => {
+      await loadModel();
+      await startCamera();
+    });
+    btnStop.addEventListener('click', () => stopCamera());
+    btnSnap.addEventListener('click', () => predictOnce());
+    btnToggle.addEventListener('click', () => {
+      if (!model || !video.srcObject) return;
+      if (continuous) stopContinuous(); else startContinuous();
+    });
+
+    // Nhận message từ Thunkable nếu cần cấu hình động
+    if (window.ThunkableWebviewerExtension) {
+      window.ThunkableWebviewerExtension.receiveMessage((msg) => {
+        try {
+          const data = JSON.parse(msg);
+          if (data && data.modelUrlBase) {
+            // Cho phép đổi URL model từ app
+            if (typeof data.modelUrlBase === "string" && data.modelUrlBase.endsWith("/")) {
+              log("Đổi MODEL_URL_BASE sang: " + data.modelUrlBase);
+              // Cập nhật base và reload model
+              window.MODEL_URL_BASE = data.modelUrlBase;
+            }
+          }
+        } catch(e) {
+          // ignore
+        }
+      });
+    }
+  </script>
+</body>
+</html>
